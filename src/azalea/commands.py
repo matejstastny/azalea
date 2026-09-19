@@ -5,6 +5,7 @@ import json
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote
 
 from azalea.config import (
@@ -86,7 +87,12 @@ def _check_compat(target_mc, loader):
         mod = json.loads(f.read_text())
         pid = mod["project_id"]
         slug = mod["slug"]
-        versions = http_json(f"{API}/project/{pid}/version")
+        try:
+            versions = http_json(f"{API}/project/{pid}/version")
+        except HTTPError as e:
+            if e.code == 404:
+                return slug
+            raise
         compatible = any(
             mc_version_matches(target_mc, v.get("game_versions", []))
             and (
@@ -689,11 +695,28 @@ def init(
     log_ok(f"Initialized · {name} · MC {mc_version} · {target_loader} {loader_version or '?'}")
 
 
-def upgrade(target_mc_arg=None):
+def upgrade(target_mc_arg=None, loader_only=False):
     cfg = load_config()
     current_mc = cfg["minecraft_version"]
     loader = cfg["loader"]
     loader_ver = cfg["loader_version"]
+
+    if loader_only:
+        if target_mc_arg:
+            log_err("Cannot use --loader together with a target Minecraft version")
+            return
+        with spinning(f"Resolving latest {loader} loader version"):
+            new_loader_ver = get_latest_loader_version(loader, current_mc)
+        if not new_loader_ver:
+            log_err(f"Could not resolve a {loader} loader version for Minecraft {current_mc}")
+            return
+        if new_loader_ver == loader_ver:
+            log_warn(f"{loader} loader already latest")
+            return
+        cfg["loader_version"] = new_loader_ver
+        save_json(CONFIG, cfg)
+        log_ok(f"Updated {loader} loader to {new_loader_ver}")
+        return
 
     if target_mc_arg:
         target_mc = resolve_target_mc(target_mc_arg)

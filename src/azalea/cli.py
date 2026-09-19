@@ -113,6 +113,11 @@ def main():
         nargs="?",
         help="Target Minecraft version (defaults to latest release)",
     )
+    u.add_argument(
+        "--loader",
+        action="store_true",
+        help="Only upgrade the mod loader version, keep the current Minecraft version",
+    )
 
     s = sub.add_parser("search", help="Search Modrinth for mods, resourcepacks, or shaders")
     s.add_argument("query", help="Search query")
@@ -210,7 +215,7 @@ def main():
         elif args.cmd == "update":
             update_all(force=getattr(args, "force", False))
         elif args.cmd == "upgrade":
-            upgrade(args.mc)
+            upgrade(args.mc, loader_only=args.loader)
         elif args.cmd == "search":
             search(args.query)
         elif args.cmd == "info":
