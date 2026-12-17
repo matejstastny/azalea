@@ -9,12 +9,13 @@ from azalea.commands import (
     info,
     init,
     install_from_file,
-    install_mod,
+    install_modpack,
+    install_mods,
     list_installed,
     pin_mod,
     readme,
     remove_from_file,
-    remove_mod,
+    remove_mods,
     search,
     unpin_mod,
     update_all,
@@ -60,15 +61,33 @@ def main():
     sub.add_parser("list", help="List installed mods, resource packs, and shaders")
 
     a = sub.add_parser("add", help="Add a Modrinth mod")
-    a.add_argument("mod", nargs="?", help="Mod name or slug")
+    a.add_argument(
+        "mods",
+        nargs="*",
+        metavar="MOD",
+        help=(
+            "Mod name, slug, or Modrinth link. Several can be given at once; "
+            "if they don't all name a project they are searched as one phrase"
+        ),
+    )
     a.add_argument(
         "-f",
         "--file",
         help="Install mods from file (one per line)",
     )
+    a.add_argument(
+        "-m",
+        "--modpack",
+        help="Install every mod, resourcepack, and shader from a Modrinth modpack",
+    )
 
-    r = sub.add_parser("remove", help="Remove a Modrinth mod")
-    r.add_argument("slug", nargs="?", help="Mod slug")
+    r = sub.add_parser("remove", help="Remove installed mods")
+    r.add_argument(
+        "mods",
+        nargs="*",
+        metavar="MOD",
+        help="Mod name or slug; several can be given at once, and close matches are accepted",
+    )
     r.add_argument(
         "-f",
         "--file",
@@ -120,16 +139,16 @@ def main():
     )
 
     s = sub.add_parser("search", help="Search Modrinth for mods, resourcepacks, or shaders")
-    s.add_argument("query", help="Search query")
+    s.add_argument("query", nargs="+", help="Search query")
 
     i = sub.add_parser("info", help="Display details of an installed mod")
-    i.add_argument("slug", help="Mod slug")
+    i.add_argument("slug", help="Mod name or slug")
 
     pin = sub.add_parser("pin", help="Lock a mod to its current version (skip during updates)")
-    pin.add_argument("slug", help="Mod slug")
+    pin.add_argument("slug", help="Mod name or slug")
 
     unpin = sub.add_parser("unpin", help="Remove a pin from a mod")
-    unpin.add_argument("slug", help="Mod slug")
+    unpin.add_argument("slug", help="Mod name or slug")
 
     prism = sub.add_parser("prism", help="Export the pack and open it in Prism Launcher")
     prism.add_argument(
@@ -193,18 +212,20 @@ def main():
         elif args.cmd == "add":
             if args.file:
                 install_from_file(args.file)
-            elif args.mod:
-                install_mod(args.mod)
+            elif args.modpack:
+                install_modpack(args.modpack)
+            elif args.mods:
+                install_mods(args.mods)
             else:
-                log_err("Provide a mod slug or use -f <file>")
+                log_err("Provide a mod name, link, -f <file>, or --modpack <slug>")
                 sys.exit(1)
         elif args.cmd == "remove":
             if args.file:
                 remove_from_file(args.file)
-            elif args.slug:
-                remove_mod(args.slug)
+            elif args.mods:
+                remove_mods(args.mods)
             else:
-                log_err("Provide a mod slug or use -f <file>")
+                log_err("Provide one or more mod slugs, or use -f <file>")
                 sys.exit(1)
         elif args.cmd == "check":
             check(args.mc)
@@ -217,7 +238,7 @@ def main():
         elif args.cmd == "upgrade":
             upgrade(args.mc, loader_only=args.loader)
         elif args.cmd == "search":
-            search(args.query)
+            search(" ".join(args.query))
         elif args.cmd == "info":
             info(args.slug)
         elif args.cmd == "pin":

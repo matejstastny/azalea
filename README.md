@@ -36,6 +36,9 @@ azalea init                                      # interactive setup
 azalea init --yes                                # non-interactive, all defaults
 azalea init --mc 1.21.1 --loader neoforge        # non-interactive, specific values
 azalea add sodium                                # install a mod by slug or search term
+azalea add sodium lithium ferrite-core           # install several at once
+azalea add fabric api                            # unquoted search phrase
+azalea add https://modrinth.com/mod/sodium       # install from a Modrinth link
 azalea list                                      # show all installed content
 azalea export                                    # build a .mrpack archive in dist/
 ```
@@ -47,14 +50,15 @@ azalea export                                    # build a .mrpack archive in di
 | `azalea init` | Initialise a new pack interactively |
 | `azalea init --yes` | Non-interactive init with defaults (`--mc`, `--loader`, `--name`, `--author`, `--pack-version`, `--license` to override) |
 | `azalea list` | List all installed mods, resource packs, and shaders |
-| `azalea add <slug>` | Add a mod, resource pack, or shader from Modrinth |
+| `azalea add <mod>...` | Add mods, resource packs, or shaders from Modrinth. Takes slugs, search terms, or Modrinth links, several at a time. Multiple words that don't all name a project are searched as one phrase, so `azalea add fabric api` works |
+| `azalea add <link>` | Add from a Modrinth URL. A link to one specific version (`/mod/sodium/version/<id>`) installs exactly that version |
 | `azalea add -f <file>` | Batch install from a text file (one slug per line) |
-| `azalea remove <slug>` | Remove a mod and prune unused dependencies |
+| `azalea remove <mod>...` | Remove one or more mods and prune unused dependencies. Names don't have to be exact: close matches are resolved, and ambiguous ones are listed to pick from |
 | `azalea remove -f <file>` | Batch remove from a text file (one slug per line) |
 | `azalea search <query>` | Browse Modrinth without installing |
-| `azalea info <slug>` | Show details of an installed mod |
-| `azalea pin <slug>` | Lock a mod to its current version (skip during updates) |
-| `azalea unpin <slug>` | Remove a version lock |
+| `azalea info <mod>` | Show details of an installed mod |
+| `azalea pin <mod>` | Lock a mod to its current version (skip during updates) |
+| `azalea unpin <mod>` | Remove a version lock |
 | `azalea update` | Update all installed content to the latest compatible versions |
 | `azalea update -f` | Force re-fetch metadata even if already on latest |
 | `azalea upgrade [mc]` | Upgrade the pack to a new Minecraft version |
@@ -62,7 +66,7 @@ azalea export                                    # build a .mrpack archive in di
 | `azalea export` | Export a `.mrpack` archive to `dist/` |
 | `azalea export --client` | Export client-only content (skips server-side mods) |
 | `azalea readme` | Regenerate the mod table in your project `README.md` |
-| `azalea prism` | Export the pack and open it in Prism Launcher |
+| `azalea prism` | Export the pack and open it in Prism Launcher (detached, nothing is printed to your shell) |
 | `azalea prism --client` | Export client-only and open in Prism Launcher |
 
 ## Server

@@ -1,10 +1,12 @@
 """Prism Launcher integration: export and import pack."""
 
 import json
+import os
 import shutil
 import subprocess
 import zipfile
 from pathlib import Path
+from typing import Any
 
 from azalea.commands import export
 from azalea.log import log_err, log_info, log_ok
@@ -26,6 +28,26 @@ def _find_prism() -> list[str] | None:
         if "org.prismlauncher.PrismLauncher" in result.stdout:
             return ["flatpak", "run", "org.prismlauncher.PrismLauncher"]
     return None
+
+
+def _spawn_detached(cmd: list[str]) -> None:
+    """Start a GUI app fully detached, so it survives azalea exiting and stays silent."""
+    kwargs: dict[str, Any] = {}
+    if hasattr(os, "setsid"):
+        kwargs["start_new_session"] = True
+    else:  # windows: no console, own process group
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+
+    subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        **kwargs,
+    )
 
 
 def _patch_mrpack(src: Path, tag: str) -> Path:
@@ -66,5 +88,5 @@ def prism_import(client_only: bool = False, tag: str = "azalea-dev") -> None:
     dev_path = _patch_mrpack(path, tag)
 
     log_info(f"Opening {dev_path.name} in Prism Launcher…")
-    subprocess.Popen(cmd + ["--import", str(dev_path.resolve())])
+    _spawn_detached(cmd + ["--import", str(dev_path.resolve())])
     log_ok("Prism Launcher launched")

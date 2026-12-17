@@ -2,7 +2,7 @@
 
 import sys
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlparse
 from urllib.request import urlopen
 
 from azalea.config import API, MODS
@@ -18,6 +18,25 @@ _SHADER_LOADER_MODS = {
     "optifabric": "optifine",
 }
 
+# path segments modrinth.com uses before a project slug
+_PROJECT_PATH_TYPES = {
+    "mod",
+    "mods",
+    "plugin",
+    "plugins",
+    "datapack",
+    "datapacks",
+    "resourcepack",
+    "resourcepacks",
+    "shader",
+    "shaders",
+    "modpack",
+    "modpacks",
+    "project",
+}
+
+_MODRINTH_HOSTS = {"modrinth.com", "api.modrinth.com"}
+
 
 def _installed_shader_loaders() -> set:
     """Return the set of shader loader names present in the pack's mods/ directory."""
@@ -28,19 +47,73 @@ def _installed_shader_loaders() -> set:
     return active
 
 
-def search_projects(query):
-    """Search Modrinth and interactively ask the user to choose."""
+def parse_modrinth_url(value: str) -> tuple[str, str | None] | None:
+    """Parse a Modrinth link into (slug, version).
+
+    Returns None when the input is not a Modrinth project link. `version` is the version
+    id or number when the link points at one specific version, otherwise None. Handles
+    links with or without a scheme, with trailing pages (/gallery, /versions) and with
+    query strings or fragments.
+    """
+    text = value.strip()
+    if "modrinth.com" not in text.lower():
+        return None
+
+    if "://" not in text:
+        text = f"https://{text}"
+
+    parsed = urlparse(text)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    if host not in _MODRINTH_HOSTS:
+        return None
+
+    parts = [p for p in parsed.path.split("/") if p]
+    # api.modrinth.com links carry an API version first, e.g. /v2/project/sodium
+    if parts and len(parts[0]) > 1 and parts[0][0] == "v" and parts[0][1:].isdigit():
+        parts = parts[1:]
+
+    if len(parts) < 2 or parts[0].lower() not in _PROJECT_PATH_TYPES:
+        return None
+
+    slug = unquote(parts[1])
+    version = None
+    if len(parts) >= 4 and parts[2].lower() in ("version", "versions"):
+        version = unquote(parts[3])
+
+    return slug, version
+
+
+def lookup_project(slug):
+    """Fetch a project by slug or id. Returns None when it does not exist."""
+    try:
+        return http_json(f"{API}/project/{quote(slug, safe='')}")
+    except HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def find_project(identifier):
+    """Resolve a slug, project id, or Modrinth link to a project. None when not found.
+
+    Never prompts, so it is safe to use for probing whether an argument names a project.
+    """
+    parsed = parse_modrinth_url(identifier)
+    return lookup_project(parsed[0] if parsed else identifier)
+
+
+def search_hits(query, limit=10):
+    """Return raw Modrinth search hits for an installable project query."""
     facets = quote(
         '[["project_type:mod","project_type:resourcepack","project_type:shader","project_type:datapack"]]'
     )
     with spinning("Searching Modrinth"):
-        data = http_json(f"{API}/search?query={quote(query)}&limit=10&facets={facets}")
-    hits = data.get("hits", [])
+        data = http_json(f"{API}/search?query={quote(query)}&limit={limit}&facets={facets}")
+    return data.get("hits", [])
 
-    if not hits:
-        log_warn("No matching projects found")
-        return None
 
+def prompt_select(hits):
+    """Ask the user to pick one of the search hits. Returns None if cancelled."""
     log_info("Select a project:")
     printed_lines = 1
     for i, h in enumerate(hits, 1):
@@ -70,17 +143,28 @@ def search_projects(query):
         log_warn("Invalid selection.")
 
 
-def resolve_project(user_input):
-    if "modrinth.com" in user_input:
-        slug = user_input.rstrip("/").split("/")[-1]
-    else:
-        slug = user_input
+def search_projects(query):
+    """Search Modrinth and interactively ask the user to choose."""
+    hits = search_hits(query)
 
-    try:
-        return http_json(f"{API}/project/{slug}")
-    except HTTPError as e:
-        if e.code != 404:
-            raise
+    if not hits:
+        log_warn("No matching projects found")
+        return None
+
+    return prompt_select(hits)
+
+
+def resolve_project(user_input):
+    parsed = parse_modrinth_url(user_input)
+    slug = parsed[0] if parsed else user_input
+
+    project = lookup_project(slug)
+    if project:
+        return project
+
+    if parsed:
+        log_err(f"No Modrinth project named '{slug}'")
+        sys.exit(1)
 
     result = search_projects(slug)
     if not result:
@@ -88,6 +172,16 @@ def resolve_project(user_input):
         sys.exit(1)
 
     return http_json(f"{API}/project/{result['project_id']}")
+
+
+def find_version(project_id, ref):
+    """Fetch one specific version by id or version number. None when it does not exist."""
+    try:
+        return http_json(f"{API}/project/{project_id}/version/{quote(ref, safe='')}")
+    except HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
 
 
 def find_best_version(project_id, mc, loader):

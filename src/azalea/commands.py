@@ -1,12 +1,16 @@
 """All CLI command implementations."""
 
+import difflib
 import io
 import json
+import re
+import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from azalea.config import (
     API,
@@ -38,7 +42,15 @@ from azalea.minecraft import (
     mc_version_matches,
     resolve_target_mc,
 )
-from azalea.modrinth import find_best_version, resolve_project
+from azalea.modrinth import (
+    find_best_version,
+    find_project,
+    find_version,
+    parse_modrinth_url,
+    prompt_select,
+    resolve_project,
+    search_hits,
+)
 from azalea.util import (
     ensure_pack_dirs,
     http_json,
@@ -53,6 +65,14 @@ _ALL_CONTENT_DIRS = [
     (SHADERPACKS, "shader"),
 ]
 
+# mrpack dependency IDs per the Modrinth modpack format spec; only fabric/quilt use "-loader"
+_LOADER_DEP_KEYS = {
+    "fabric": "fabric-loader",
+    "quilt": "quilt-loader",
+    "forge": "forge",
+    "neoforge": "neoforge",
+}
+
 
 def _find_installed(slug):
     """Return (path, type_name) for an installed slug, or (None, None)."""
@@ -61,6 +81,92 @@ def _find_installed(slug):
         if p.exists():
             return p, type_name
     return None, None
+
+
+def _normalise(name):
+    """Lowercase a name and drop everything that isn't a letter or digit."""
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _installed_entries():
+    """Return [(path, type_name)] for every installed project."""
+    entries = []
+    for dir_path, type_name in _ALL_CONTENT_DIRS:
+        for p in sorted(dir_path.glob("*.json")):
+            entries.append((p, type_name))
+    return entries
+
+
+def _fuzzy_matches(query):
+    """Return installed entries loosely matching query, best candidates first."""
+    q = _normalise(query)
+    if not q:
+        return []
+
+    keyed = [(_normalise(p.stem), p, type_name) for p, type_name in _installed_entries()]
+
+    exact = [(p, t) for key, p, t in keyed if key == q]
+    if exact:
+        return exact
+
+    # shortest first, so "sodi" offers sodium before sodium-extra
+    prefix = [(p, t) for key, p, t in keyed if key.startswith(q)]
+    substring = [(p, t) for key, p, t in keyed if q in key and not key.startswith(q)]
+    ranked = sorted(prefix, key=lambda e: len(e[0].stem)) + sorted(
+        substring, key=lambda e: len(e[0].stem)
+    )
+    if ranked:
+        return ranked
+
+    by_key = {key: (p, t) for key, p, t in keyed}
+    close = difflib.get_close_matches(q, list(by_key), n=5, cutoff=0.55)
+    return [by_key[key] for key in close]
+
+
+def _prompt_match(query, matches):
+    """Ask which of several matching projects was meant. Returns (path, type) or (None, None)."""
+    log_info(f"'{query}' matches several installed projects:")
+    for i, (p, type_name) in enumerate(matches, 1):
+        print(f"  {Log.BOLD}{i}){Log.RESET} {Log.CYAN}{p.stem}{Log.RESET} ({type_name})")
+    while True:
+        try:
+            choice = input("Enter number (or press Enter to cancel): ").strip()
+        except EOFError:
+            return None, None
+        if not choice:
+            return None, None
+        if choice.isdigit() and 1 <= int(choice) <= len(matches):
+            return matches[int(choice) - 1]
+        log_warn("Invalid selection.")
+
+
+def _resolve_installed(query):
+    """Find an installed project by slug, falling back to fuzzy matching.
+
+    Returns (path, type_name), or (None, None) when nothing matched or the user cancelled.
+    """
+    p, type_name = _find_installed(query)
+    if p:
+        return p, type_name
+
+    matches = _fuzzy_matches(query)
+    if not matches:
+        log_warn(f"{query} is not installed")
+        return None, None
+
+    if len(matches) == 1:
+        p, type_name = matches[0]
+        log_info(f"'{query}' → {p.stem}")
+        return p, type_name
+
+    if not sys.stdin.isatty():
+        log_err(
+            f"'{query}' matches several installed projects: "
+            + ", ".join(p.stem for p, _ in matches)
+        )
+        return None, None
+
+    return _prompt_match(query, matches)
 
 
 def _project_id_to_slug():
@@ -110,14 +216,17 @@ def _check_compat(target_mc, loader):
     return [r for r in results if r is not None]
 
 
-def install_mod(identifier, installed=None, explicit=True):
+def install_mod(identifier, installed=None, explicit=True, project=None):
     if installed is None:
         installed = set()
 
     cfg = load_config()
     mc, loader = cfg["minecraft_version"], cfg["loader"]
 
-    proj = resolve_project(identifier)
+    parsed = parse_modrinth_url(identifier) if isinstance(identifier, str) else None
+    version_ref = parsed[1] if parsed else None
+
+    proj = project or resolve_project(identifier)
     pid, slug = proj["id"], proj["slug"]
 
     project_type = proj.get("project_type", "mod")
@@ -143,8 +252,20 @@ def install_mod(identifier, installed=None, explicit=True):
         return
     installed.add(slug)
 
-    with spinning(f"Resolving {slug}"):
-        version = find_best_version(pid, mc, loader)
+    if version_ref:
+        with spinning(f"Resolving {slug} {version_ref}"):
+            version = find_version(pid, version_ref)
+        if not version:
+            log_err(f"{slug} has no version '{version_ref}'")
+            return
+        if not mc_version_matches(mc, version.get("game_versions", [])):
+            log_warn(
+                f"{slug} {version['version_number']} does not list Minecraft {mc}; "
+                "installing anyway"
+            )
+    else:
+        with spinning(f"Resolving {slug}"):
+            version = find_best_version(pid, mc, loader)
     if not version:
         if project_type == "resourcepack":
             log_warn(f"No version of {slug} matches Minecraft {mc}; installing latest available")
@@ -191,10 +312,83 @@ def install_mod(identifier, installed=None, explicit=True):
 
     target_dir.mkdir(exist_ok=True)
     save_json(target_dir / f"{slug}.json", data)
-    log_ok(f"Installed {slug}")
+    log_ok(f"Installed {slug} {version['version_number']}")
+    if version_ref:
+        log_info(f"Run `azalea pin {slug}` to keep this version through updates")
 
     for dep in deps:
         install_mod(dep, installed, explicit=False)
+
+
+def _install_batch(identifiers: list[str], projects: list | None = None):
+    """Install a list of identifiers, surviving individual failures.
+
+    Returns (installed, failed) lists of the identifiers that worked and didn't.
+    """
+    installed: set[str] = set()
+    ok: list[str] = []
+    failed: list[str] = []
+
+    for i, identifier in enumerate(identifiers):
+        project = projects[i] if projects else None
+        try:
+            install_mod(identifier, installed=installed, explicit=True, project=project)
+            ok.append(identifier)
+        except SystemExit:
+            log_err(f"Failed to install {identifier}")
+            failed.append(identifier)
+        except Exception as e:
+            log_err(f"Failed to install {identifier}: {e}")
+            failed.append(identifier)
+
+    return ok, failed
+
+
+def _report_batch(ok: list[str], failed: list[str]):
+    if ok:
+        log_ok(f"Batch install complete: {len(ok)} installed")
+    if failed:
+        log_warn(f"{len(failed)} entries failed: " + ", ".join(failed))
+
+
+def install_mods(identifiers: list[str]):
+    """Install one or more mods given as slugs, search terms, or Modrinth links.
+
+    Several arguments normally mean several mods (`azalea add sodium lithium`), but when
+    any of them isn't a real project the whole lot is treated as one search phrase, so
+    `azalea add fabric api` works too.
+    """
+    names = [i.strip() for i in identifiers if i.strip()]
+
+    if not names:
+        log_err("Provide a mod name, slug, or Modrinth link")
+        return
+
+    if len(names) == 1:
+        install_mod(names[0])
+        return
+
+    projects = [find_project(name) for name in names]
+
+    if all(projects):
+        ok, failed = _install_batch(names, projects)
+        _report_batch(ok, failed)
+        return
+
+    phrase = " ".join(names)
+    hits = search_hits(phrase)
+
+    if hits:
+        selected = prompt_select(hits)
+        if selected:
+            install_mod(selected["project_id"])
+        return
+
+    unknown = [name for name, proj in zip(names, projects) if proj is None]
+    log_warn(f'Nothing on Modrinth matches "{phrase}", adding each argument separately')
+    log_info("Unrecognised: " + ", ".join(unknown))
+    ok, failed = _install_batch(names, projects)
+    _report_batch(ok, failed)
 
 
 def install_from_file(file_path: str):
@@ -204,33 +398,157 @@ def install_from_file(file_path: str):
         log_err(f"File not found: {file_path}")
         return
 
-    failed: list[str] = []
-    installed_any: list[str] = []
+    entries = [
+        line.strip()
+        for line in p.read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+
+    ok, failed = _install_batch(entries)
+    _report_batch(ok, failed)
+
+
+def _resolve_modpack_entry(entry):
+    """Resolve a modrinth.index.json file entry to its Modrinth version + project.
+
+    Returns (path, version, project) on success, or (path, None, None) on failure.
+    """
+    path = entry.get("path", "")
+    hashes = entry.get("hashes", {})
+    file_hash = hashes.get("sha1") or hashes.get("sha512")
+    if not file_hash:
+        return path, None, None
+
+    algo = "sha1" if hashes.get("sha1") else "sha512"
+    try:
+        version = http_json(f"{API}/version_file/{file_hash}?algorithm={algo}")
+        project = http_json(f"{API}/project/{version['project_id']}")
+    except HTTPError:
+        return path, None, None
+
+    return path, version, project
+
+
+def install_modpack(identifier):
+    """Install every mod, resourcepack, and shader bundled in a Modrinth modpack."""
+    cfg = load_config()
+    mc, loader = cfg["minecraft_version"], cfg["loader"]
+
+    proj = resolve_project(identifier)
+    pid, slug = proj["id"], proj["slug"]
+
+    if proj.get("project_type") != "modpack":
+        log_err(f"{slug} is not a modpack")
+        return
+
+    with spinning(f"Resolving {slug}"):
+        version = find_best_version(pid, mc, loader)
+        if not version:
+            versions = http_json(f"{API}/project/{pid}/version")
+            version = versions[0] if versions else None
+
+    if not version:
+        log_err(f"No versions available for {slug}")
+        return
+    if not mc_version_matches(mc, version.get("game_versions", [])):
+        log_warn(
+            f"{slug} {version.get('version_number', '?')} targets a different Minecraft "
+            f"version than this pack ({mc}); installing anyway"
+        )
+
+    file = next((f for f in version["files"] if f.get("primary")), version["files"][0])
+
+    with spinning(f"Downloading {slug} {version.get('version_number', '?')}"):
+        req = Request(file["url"], headers={"User-Agent": "azalea/0.1"})
+        with urlopen(req) as r:
+            archive = r.read()
+        with zipfile.ZipFile(io.BytesIO(archive)) as z:
+            index = json.loads(z.read("modrinth.index.json"))
+
+    entries = index.get("files", [])
+    if not entries:
+        log_warn(f"{slug} has no downloadable files")
+        return
+
+    with spinning(f"Resolving {len(entries)} files from {slug}"):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            resolved = list(pool.map(_resolve_modpack_entry, entries))
+
     installed: set[str] = set()
+    failed: list[str] = []
 
-    for raw in p.read_text().splitlines():
-        line = raw.strip()
-
-        if not line or line.startswith("#"):
-            continue
-        name = line
-
-        try:
-            install_mod(line, installed=installed, explicit=True)
-            installed_any.append(name)
-        except SystemExit:
-            log_err(f"Failed to install {line}")
-            failed.append(name)
-            continue
-        except Exception as e:
-            log_err(f"Failed to install {line}: {e}")
-            failed.append(name)
+    for path, ver, content_proj in resolved:
+        if ver is None:
+            failed.append(path)
             continue
 
-    if installed_any:
-        log_ok(f"Batch install complete: {len(installed_any)} installed")
+        if path.startswith("mods/"):
+            target_dir = MODS
+        elif path.startswith("resourcepacks/"):
+            target_dir = RESOURCEPACKS
+        elif path.startswith("shaderpacks/"):
+            target_dir = SHADERPACKS
+        else:
+            continue
+
+        content_slug = content_proj["slug"]
+
+        existing_path, _ = _find_installed(content_slug)
+        if existing_path:
+            data = json.loads(existing_path.read_text())
+            if not data.get("explicit", False):
+                data["explicit"] = True
+                save_json(existing_path, data)
+            installed.add(content_slug)
+            continue
+
+        vfile = next((f for f in ver["files"] if f.get("primary")), ver["files"][0])
+
+        client_supported = content_proj.get("client_side", "unknown") != "unsupported"
+        server_supported = content_proj.get("server_side", "unknown") != "unsupported"
+        if client_supported and server_supported:
+            side = "both"
+        elif client_supported:
+            side = "client"
+        elif server_supported:
+            side = "server"
+        else:
+            side = "unknown"
+
+        deps = [
+            d["project_id"]
+            for d in ver.get("dependencies", [])
+            if d.get("dependency_type") == "required"
+        ]
+
+        data = {
+            "project_id": content_proj["id"],
+            "slug": content_slug,
+            "version_id": ver["id"],
+            "version_number": ver.get("version_number", "?"),
+            "side": side,
+            "file": {
+                "url": vfile["url"],
+                "filename": vfile["filename"],
+                "sha512": vfile["hashes"]["sha512"],
+                "sha1": vfile["hashes"].get("sha1"),
+                "size": vfile.get("size", 0),
+            },
+            "explicit": True,
+            "dependencies": deps,
+        }
+
+        target_dir.mkdir(exist_ok=True)
+        save_json(target_dir / f"{content_slug}.json", data)
+        installed.add(content_slug)
+
+        for dep in deps:
+            install_mod(dep, installed, explicit=False)
+
+    if installed:
+        log_ok(f"Installed {len(installed)} projects from {slug}")
     if failed:
-        log_warn(f"{len(failed)} entries failed: " + ", ".join(failed))
+        log_warn(f"{len(failed)} files could not be resolved: " + ", ".join(failed))
 
 
 def prune_unused_deps():
@@ -263,17 +581,25 @@ def prune_unused_deps():
     return removed
 
 
-def remove_mod(slug):
-    p, _ = _find_installed(slug)
-    if not p:
-        log_warn("Not installed")
-        return
-    p.unlink()
-    log_info(f"Removed {slug}")
+def remove_mods(names):
+    """Remove one or more installed projects, then prune dependencies left behind."""
+    removed = []
 
-    removed = prune_unused_deps()
-    if removed:
-        log_info("Pruned unused dependencies: " + ", ".join(removed))
+    for name in names:
+        p, _ = _resolve_installed(name)
+        if not p:
+            continue
+        slug = p.stem
+        p.unlink()
+        removed.append(slug)
+        log_ok(f"Removed {slug}")
+
+    if not removed:
+        return
+
+    pruned = prune_unused_deps()
+    if pruned:
+        log_info("Pruned unused dependencies: " + ", ".join(pruned))
 
 
 def remove_from_file(file_path: str):
@@ -283,11 +609,13 @@ def remove_from_file(file_path: str):
         log_err(f"File not found: {file_path}")
         return
 
+    names = []
     for raw in p.read_text().splitlines():
         line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        remove_mod(line)
+        if line and not line.startswith("#"):
+            names.append(line)
+
+    remove_mods(names)
 
 
 def check(user_arg=None):
@@ -377,10 +705,8 @@ def export(client_only: bool = False):
         "minecraft": cfg["minecraft_version"],
     }
 
-    if cfg.get("loader") == "fabric" and cfg.get("loader_version"):
-        deps["fabric-loader"] = cfg["loader_version"]
-    elif cfg.get("loader") and cfg.get("loader_version"):
-        deps[f"{cfg['loader']}-loader"] = cfg["loader_version"]
+    if cfg.get("loader") in _LOADER_DEP_KEYS and cfg.get("loader_version"):
+        deps[_LOADER_DEP_KEYS[cfg["loader"]]] = cfg["loader_version"]
 
     manifest = {
         "formatVersion": 1,
@@ -928,10 +1254,9 @@ def search(query):
 
 def info(slug):
     """Display details of an installed mod/resourcepack/shader."""
-    p, type_name = _find_installed(slug)
+    p, type_name = _resolve_installed(slug)
 
     if not p:
-        log_warn(f"{slug} is not installed")
         return
 
     data = json.loads(p.read_text())
@@ -957,10 +1282,10 @@ def info(slug):
 
 def pin_mod(slug):
     """Lock a mod to its current version, skipping it during updates."""
-    p, _ = _find_installed(slug)
+    p, _ = _resolve_installed(slug)
     if not p:
-        log_warn(f"{slug} is not installed")
         return
+    slug = p.stem
     data = json.loads(p.read_text())
     data["pinned"] = True
     save_json(p, data)
@@ -969,10 +1294,10 @@ def pin_mod(slug):
 
 def unpin_mod(slug):
     """Remove the pin from a mod so it can be updated again."""
-    p, _ = _find_installed(slug)
+    p, _ = _resolve_installed(slug)
     if not p:
-        log_warn(f"{slug} is not installed")
         return
+    slug = p.stem
     data = json.loads(p.read_text())
     if not data.get("pinned"):
         log_info(f"{slug} is not pinned")
