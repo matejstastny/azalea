@@ -127,6 +127,14 @@ def get_latest_neoforge_loader(mc_version):
         return None
 
 
+def neoforge_installer_url(version):
+    """Return the NeoForge server installer URL for a loader version."""
+    return (
+        "https://maven.neoforged.net/releases/net/neoforged/neoforge/"
+        f"{version}/neoforge-{version}-installer.jar"
+    )
+
+
 def get_latest_forge_loader(mc_version):
     """Return the latest Forge version for the given MC version, or None."""
     try:

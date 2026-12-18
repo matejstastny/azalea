@@ -14,12 +14,13 @@ from urllib.request import Request, urlopen
 
 from azalea.config import API, BASE, SERVER_OVERRIDES, SHARED_OVERRIDES
 from azalea.log import Log, log_err, log_info, log_ok, log_warn, spinning
-from azalea.minecraft import get_latest_fabric_installer_version
+from azalea.minecraft import get_latest_fabric_installer_version, neoforge_installer_url
 from azalea.modrinth import download_content, find_best_version
 from azalea.util import download_file, http_json, save_json
 
 GITHUB_API = "https://api.github.com"
 SERVER_CONFIG_FILE = "azalea-server.json"
+SERVER_LOADERS = ("fabric", "neoforge")
 
 
 # ---------------------------------------------------------------------------
@@ -385,37 +386,21 @@ def _download_server_mods(pack_root, mods_dir, mc, loader):
     return mod_versions
 
 
-def _build(pack_root, source, installed_tag, accept_eula):
-    """Core build: download mods + jar, apply overrides, write server config."""
-    cfg_path = pack_root / "azalea.json"
-    if not cfg_path.exists():
-        log_err("azalea.json not found in source")
-        sys.exit(1)
-    cfg = json.loads(cfg_path.read_text())
-    mc = cfg["minecraft_version"]
-    loader = cfg["loader"]
-    loader_version = cfg["loader_version"]
+def _neoforge_args_file(server_dir, loader_version):
+    """Path to the arg file the NeoForge installer generates for launching."""
+    return (
+        server_dir
+        / "libraries"
+        / "net"
+        / "neoforged"
+        / "neoforge"
+        / loader_version
+        / "unix_args.txt"
+    )
 
-    log_info(f"MC {mc}  ·  {loader} {loader_version}")
 
-    server_dir = Path(".")
-    server_dir.mkdir(parents=True, exist_ok=True)
-    mods_dir = server_dir / "mods"
-    if mods_dir.exists():
-        shutil.rmtree(mods_dir)
-    mods_dir.mkdir()
-
-    # Download server-side mods
-    mod_versions = _download_server_mods(pack_root, mods_dir, mc, loader)
-
-    _ensure_fabric_api(mod_versions, mods_dir, mc, loader)
-    log_ok(f"Downloaded {len(mod_versions)} server mods")
-
-    # Download server jar (Fabric only for now)
-    if loader != "fabric":
-        log_err(f"Server build currently only supports Fabric (loader: {loader})")
-        sys.exit(1)
-
+def _install_fabric_server(server_dir, mc, loader_version):
+    """Download the Fabric launch jar as server.jar."""
     installer_version = get_latest_fabric_installer_version()
     if not installer_version:
         log_err("Could not resolve Fabric installer version")
@@ -431,6 +416,82 @@ def _build(pack_root, source, installed_tag, accept_eula):
         log_err("Failed to download server jar")
         sys.exit(1)
     log_ok("Downloaded server.jar")
+
+
+def _install_neoforge_server(server_dir, loader_version):
+    """Run the NeoForge installer, which lays down libraries/ and the launch arg files.
+
+    NeoForge has no single server jar, it is started from an arg file instead.
+    """
+    installer = server_dir / f"neoforge-{loader_version}-installer.jar"
+
+    with spinning(f"Downloading NeoForge {loader_version} installer"):
+        result = download_file(neoforge_installer_url(loader_version), installer)
+    if not result:
+        log_err(f"Failed to download the NeoForge {loader_version} installer")
+        sys.exit(1)
+
+    with spinning(f"Installing NeoForge {loader_version} server"):
+        proc = subprocess.run(
+            ["java", "-jar", installer.name, "--installServer"],
+            cwd=server_dir,
+            capture_output=True,
+            text=True,
+        )
+
+    installer.unlink(missing_ok=True)
+    (server_dir / f"{installer.name}.log").unlink(missing_ok=True)
+
+    if proc.returncode != 0:
+        log_err(f"NeoForge installer failed (exit {proc.returncode})")
+        for line in (proc.stdout + proc.stderr).strip().splitlines()[-10:]:
+            log_err(f"  {line}")
+        sys.exit(1)
+
+    if not _neoforge_args_file(server_dir, loader_version).exists():
+        log_err("NeoForge installer finished but left no unix_args.txt behind")
+        sys.exit(1)
+
+    log_ok(f"Installed NeoForge {loader_version} server")
+
+
+def _build(pack_root, source, installed_tag, accept_eula):
+    """Core build: download mods + jar, apply overrides, write server config."""
+    cfg_path = pack_root / "azalea.json"
+    if not cfg_path.exists():
+        log_err("azalea.json not found in source")
+        sys.exit(1)
+    cfg = json.loads(cfg_path.read_text())
+    mc = cfg["minecraft_version"]
+    loader = cfg["loader"]
+    loader_version = cfg["loader_version"]
+
+    log_info(f"MC {mc}  ·  {loader} {loader_version}")
+
+    # checked up front: everything below this deletes and rewrites the server dir
+    if loader not in SERVER_LOADERS:
+        log_err(f"Server build does not support the {loader} loader yet")
+        log_info(f"Supported loaders: {', '.join(SERVER_LOADERS)}")
+        sys.exit(1)
+
+    server_dir = Path(".")
+    server_dir.mkdir(parents=True, exist_ok=True)
+    mods_dir = server_dir / "mods"
+    if mods_dir.exists():
+        shutil.rmtree(mods_dir)
+    mods_dir.mkdir()
+
+    # Download server-side mods
+    mod_versions = _download_server_mods(pack_root, mods_dir, mc, loader)
+
+    if loader == "fabric":
+        _ensure_fabric_api(mod_versions, mods_dir, mc, loader)
+    log_ok(f"Downloaded {len(mod_versions)} server mods")
+
+    if loader == "fabric":
+        _install_fabric_server(server_dir, mc, loader_version)
+    else:
+        _install_neoforge_server(server_dir, loader_version)
 
     # Overrides from pack
     _apply_overrides(pack_root, server_dir)
@@ -641,8 +702,11 @@ def server_info():
         tag_str += f"  {Log.YELLOW}(pinned at {pinned}){Log.RESET}"
 
     server_dir = Path(".")
-    jar_ok = (server_dir / "server.jar").exists()
-    jar_str = f"{Log.GREEN}present{Log.RESET}" if jar_ok else f"{Log.YELLOW}missing{Log.RESET}"
+    if pack.get("loader") == "neoforge":
+        launch_ok = _neoforge_args_file(server_dir, pack.get("loader_version", "")).exists()
+    else:
+        launch_ok = (server_dir / "server.jar").exists()
+    jar_str = f"{Log.GREEN}present{Log.RESET}" if launch_ok else f"{Log.YELLOW}missing{Log.RESET}"
 
     source_str = f"{Log.CYAN}{server_config.get('source', '?')}{Log.RESET}"
     mc_str = f"{Log.YELLOW}{pack.get('minecraft_version', '?')}{Log.RESET}"
@@ -710,20 +774,34 @@ def server_run():
     server_config = _load_server_config()
     run = {**_DEFAULT_RUN, **server_config.get("run", {})}
 
-    jar = server_dir / run["jar_name"]
-    if not jar.exists():
-        log_err(f"{run['jar_name']} not found - run `azalea server build` first")
-        sys.exit(1)
+    pack = server_config.get("pack", {})
+    loader = pack.get("loader", "fabric")
+
+    if loader == "neoforge":
+        # NeoForge ships no server jar, java reads the launch args from a file
+        args_file = _neoforge_args_file(server_dir, pack.get("loader_version", ""))
+        if not args_file.exists():
+            log_err(f"{args_file} not found - run `azalea server update` first")
+            sys.exit(1)
+        launch_args = [f"@{args_file.as_posix()}"]
+        launch_label = f"NeoForge {pack.get('loader_version', '?')}"
+        jar = None
+    else:
+        jar = server_dir / run["jar_name"]
+        if not jar.exists():
+            log_err(f"{run['jar_name']} not found - run `azalea server build` first")
+            sys.exit(1)
+        launch_args = ["-jar", run["jar_name"]]
+        launch_label = run["jar_name"]
 
     ram = run["ram"]
     java_bin = run["java_bin"]
     jvm_args = run["jvm_args"] if isinstance(run["jvm_args"], list) else run["jvm_args"].split()
     game_args = run["game_args"] if isinstance(run["game_args"], list) else run["game_args"].split()
 
-    pack = server_config.get("pack", {})
     required_java = _required_java_major_from_minecraft_version(pack.get("minecraft_version"))
     required_source = "minecraft metadata"
-    if required_java is None:
+    if required_java is None and jar is not None:
         required_java = _required_java_major(jar)
         required_source = "jar scan"
 
@@ -736,16 +814,14 @@ def server_run():
     )
 
     if required_java is not None and current_java is not None and current_java < required_java:
-        log_err(
-            f"Java {required_java}+ is required for {run['jar_name']} (found Java {current_java})"
-        )
+        log_err(f"Java {required_java}+ is required for {launch_label} (found Java {current_java})")
         sys.exit(1)
     elif required_java is None:
-        log_warn("Could not detect required Java version from server.jar; starting anyway")
+        log_warn("Could not detect required Java version; starting anyway")
     elif current_java is None:
         log_warn("Could not detect current Java version; starting anyway")
 
-    cmd = [java_bin, f"-Xms{ram}", f"-Xmx{ram}"] + jvm_args + ["-jar", run["jar_name"]] + game_args
+    cmd = [java_bin, f"-Xms{ram}", f"-Xmx{ram}"] + jvm_args + launch_args + game_args
     log_info(f"Starting {server_config.get('pack', {}).get('name', 'server')}…")
     log_info(" ".join(cmd))
     subprocess.run(cmd, cwd=server_dir)

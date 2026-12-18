@@ -2,6 +2,7 @@
 
 import json
 import os
+import platform
 import shutil
 import subprocess
 import zipfile
@@ -9,25 +10,138 @@ from pathlib import Path
 from typing import Any
 
 from azalea.commands import export
-from azalea.log import log_err, log_info, log_ok
+from azalea.log import log_err, log_info, log_ok, log_warn
 from azalea.util import safe_name
+
+_WIN_EXE = "prismlauncher.exe"
+
+# the Windows installer never touches PATH, so look where it records itself instead:
+# InstallDir is written on every install, InstallLocation only when an uninstaller is made
+_WIN_REG_VALUES = [
+    (r"Software\PrismLauncher", "InstallDir"),
+    (r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PrismLauncher", "InstallLocation"),
+]
+
+_MAC_APP = Path("Prism Launcher.app") / "Contents" / "MacOS" / "prismlauncher"
+
+
+def _winreg() -> Any:
+    """The stdlib winreg module, untyped so this file still checks on Linux and macOS."""
+    import winreg
+
+    return winreg
+
+
+def _prism_override() -> list[str] | None:
+    """Honour AZALEA_PRISM, for portable installs and anything in an unusual place."""
+    raw = os.environ.get("AZALEA_PRISM", "").strip().strip('"')
+    if not raw:
+        return None
+
+    candidate = Path(raw).expanduser()
+    if candidate.is_file():
+        return [str(candidate)]
+
+    found = shutil.which(raw)
+    if found:
+        return [found]
+
+    log_warn(f"AZALEA_PRISM points at '{raw}', which is not an executable — ignoring it")
+    return None
+
+
+def _windows_prism() -> list[str] | None:
+    """Find prismlauncher.exe via the registry, then the usual install directories."""
+    reg = _winreg()
+    dirs: list[Path] = []
+
+    for root in (reg.HKEY_CURRENT_USER, reg.HKEY_LOCAL_MACHINE):
+        for subkey, value_name in _WIN_REG_VALUES:
+            try:
+                with reg.OpenKey(root, subkey) as key:
+                    value, _ = reg.QueryValueEx(key, value_name)
+            except OSError:
+                continue
+            if value:
+                dirs.append(Path(value))
+
+    for var in ("LOCALAPPDATA", "ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        base = os.environ.get(var)
+        if not base:
+            continue
+        dirs += [
+            Path(base) / "Programs" / "PrismLauncher",
+            Path(base) / "PrismLauncher",
+            Path(base) / "Prism Launcher",
+        ]
+
+    for d in dirs:
+        exe = d / _WIN_EXE
+        if exe.is_file():
+            return [str(exe)]
+    return None
+
+
+def _windows_mrpack_handler() -> bool:
+    """True when some app is registered for .mrpack files."""
+    reg = _winreg()
+
+    try:
+        with reg.OpenKey(reg.HKEY_CLASSES_ROOT, ".mrpack") as key:
+            return bool(reg.QueryValueEx(key, "")[0])
+    except OSError:
+        return False
+
+
+def _macos_prism() -> list[str] | None:
+    for base in (Path("/Applications"), Path.home() / "Applications"):
+        exe = base / _MAC_APP
+        if exe.is_file():
+            return [str(exe)]
+    return None
+
+
+def _flatpak_prism() -> list[str] | None:
+    if not shutil.which("flatpak"):
+        return None
+    result = subprocess.run(
+        ["flatpak", "list", "--app", "--columns=application"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if "org.prismlauncher.PrismLauncher" in result.stdout:
+        return ["flatpak", "run", "org.prismlauncher.PrismLauncher"]
+    return None
 
 
 def _find_prism() -> list[str] | None:
     """Return the Prism Launcher command as a list, or None if not found."""
+    override = _prism_override()
+    if override:
+        return override
+
     for name in ("prismlauncher", "PrismLauncher"):
-        if shutil.which(name):
-            return [name]
-    if shutil.which("flatpak"):
-        result = subprocess.run(
-            ["flatpak", "list", "--app", "--columns=application"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if "org.prismlauncher.PrismLauncher" in result.stdout:
-            return ["flatpak", "run", "org.prismlauncher.PrismLauncher"]
-    return None
+        found = shutil.which(name)
+        if found:
+            return [found]
+
+    system = platform.system()
+    if system == "Windows":
+        return _windows_prism()
+    if system == "Darwin":
+        return _macos_prism()
+    return _flatpak_prism()
+
+
+def _missing_prism_error() -> None:
+    log_err("Prism Launcher not found")
+    if platform.system() == "Windows":
+        log_err("Install it from https://prismlauncher.org, or, for a portable copy,")
+        log_err(r"point AZALEA_PRISM at it: setx AZALEA_PRISM C:\path\to\prismlauncher.exe")
+    else:
+        log_err("Make sure 'prismlauncher' is in your PATH, or set AZALEA_PRISM to its path")
+        log_err("Download from: https://prismlauncher.org")
 
 
 def _spawn_detached(cmd: list[str]) -> None:
@@ -70,9 +184,11 @@ def _patch_mrpack(src: Path, tag: str) -> Path:
 def prism_import(client_only: bool = False, tag: str = "azalea-dev") -> None:
     """Export the pack and open it in Prism Launcher's import dialog."""
     cmd = _find_prism()
-    if not cmd:
-        log_err("Prism Launcher not found — make sure 'prismlauncher' is in your PATH")
-        log_err("Download from: https://prismlauncher.org")
+    windows = platform.system() == "Windows"
+    handoff = not cmd and windows and _windows_mrpack_handler()
+
+    if not cmd and not handoff:
+        _missing_prism_error()
         return
 
     path = export(client_only=client_only)
@@ -87,6 +203,14 @@ def prism_import(client_only: bool = False, tag: str = "azalea-dev") -> None:
 
     dev_path = _patch_mrpack(path, tag)
 
-    log_info(f"Opening {dev_path.name} in Prism Launcher…")
-    _spawn_detached(cmd + ["--import", str(dev_path.resolve())])
-    log_ok("Prism Launcher launched")
+    if cmd:
+        log_info(f"Opening {dev_path.name} in Prism Launcher…")
+        _spawn_detached(cmd + ["--import", str(dev_path.resolve())])
+        log_ok("Prism Launcher launched")
+        return
+
+    # windows fallback: Prism claims .mrpack when it installs, so let the shell route it
+    log_warn("Prism Launcher not found, opening with the default .mrpack app instead")
+    log_info(f"Opening {dev_path.name}…")
+    os.startfile(str(dev_path.resolve()))  # type: ignore[attr-defined]
+    log_ok("Handed off to your default .mrpack app")

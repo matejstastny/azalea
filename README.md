@@ -69,6 +69,25 @@ azalea export                                    # build a .mrpack archive in di
 | `azalea prism` | Export the pack and open it in Prism Launcher (detached, nothing is printed to your shell) |
 | `azalea prism --client` | Export client-only and open in Prism Launcher |
 
+### Prism Launcher
+
+`azalea prism` finds Prism on Linux (PATH or Flatpak), Windows (PATH, the registry, or the
+default install directories) and macOS (`Prism Launcher.app`), then hands the pack to it and
+detaches, so nothing from Prism lands in your shell.
+
+Portable copies and unusual install locations aren't discoverable, so point `AZALEA_PRISM` at the
+binary yourself:
+
+```bash
+# linux / macos
+export AZALEA_PRISM=~/apps/PrismLauncher/prismlauncher
+```
+
+```powershell
+# windows
+setx AZALEA_PRISM "D:\PrismLauncher\prismlauncher.exe"
+```
+
 ## Server
 
 `azalea server` builds and manages a Fabric server from any Azalea pack hosted on GitHub (or a local path). It downloads server-side mods, installs the Fabric server jar, and applies your pack's overrides automatically.
