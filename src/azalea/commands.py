@@ -3,7 +3,10 @@
 import difflib
 import io
 import json
+import os
 import re
+import shlex
+import subprocess
 import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -293,6 +296,18 @@ def install_mod(identifier, installed=None, explicit=True, project=None):
     else:
         side = "unknown"
 
+    target_path = target_dir / f"{slug}.json"
+
+    # a mod you asked for by name stays explicit when something later pulls it in
+    # as a dependency. The in-memory `installed` guard above only covers repeats
+    # within one run, so without this a dependency install from a later run
+    # silently demotes it and prune_unused_deps becomes free to delete it.
+    if not explicit and target_path.exists():
+        try:
+            explicit = json.loads(target_path.read_text()).get("explicit", False)
+        except (OSError, json.JSONDecodeError):
+            pass
+
     data = {
         "project_id": pid,
         "slug": slug,
@@ -311,7 +326,7 @@ def install_mod(identifier, installed=None, explicit=True, project=None):
     }
 
     target_dir.mkdir(exist_ok=True)
-    save_json(target_dir / f"{slug}.json", data)
+    save_json(target_path, data)
     log_ok(f"Installed {slug} {version['version_number']}")
     if version_ref:
         log_info(f"Run `azalea pin {slug}` to keep this version through updates")
@@ -638,6 +653,92 @@ def check(user_arg=None):
         log_ok(f"All mods support Minecraft {target_mc}")
 
 
+def _hook_env(cfg: dict) -> dict:
+    """Environment handed to export hooks, so a build script knows what it builds for."""
+    env = dict(os.environ)
+    env.update(
+        {
+            "AZALEA_PACK_NAME": str(cfg.get("name", "")),
+            "AZALEA_PACK_VERSION": str(cfg.get("version", "")),
+            "AZALEA_MC_VERSION": str(cfg.get("minecraft_version", "")),
+            "AZALEA_LOADER": str(cfg.get("loader", "")),
+            "AZALEA_LOADER_VERSION": str(cfg.get("loader_version", "")),
+            "AZALEA_ROOT": str(BASE.resolve()),
+        }
+    )
+    return env
+
+
+def run_export_hooks(cfg: dict, phase: str) -> None:
+    """Run the export.hooks.<phase> commands from azalea.json, in order.
+
+    A command is a string run through the shell, or a list run directly with no
+    shell at all. Either way the working directory is the pack root. The first
+    failure aborts, because a half-built export is worse than none.
+    """
+    hooks = (cfg.get("export") or {}).get("hooks") or {}
+    commands = hooks.get(phase) or []
+    if isinstance(commands, str):
+        commands = [commands]
+    if not commands:
+        return
+
+    env = _hook_env(cfg)
+    for command in commands:
+        shell = isinstance(command, str)
+        label = command if shell else shlex.join(command)
+        log_info(f"{phase}-export hook: {label}")
+        sys.stdout.flush()  # the hook writes to the same terminal, keep the order honest
+        try:
+            result = subprocess.run(command, shell=shell, cwd=str(BASE), env=env, check=False)
+        except OSError as e:
+            log_err(f"{phase}-export hook could not start: {e}")
+            sys.exit(1)
+        if result.returncode != 0:
+            log_err(f"{phase}-export hook failed with exit code {result.returncode}")
+            sys.exit(1)
+
+
+def _collect_includes(cfg: dict) -> dict[str, Path]:
+    """Resolve export.include into {path inside overrides/: source file}.
+
+    Each entry is {"from": ..., "to": ...}. `from` is a path or glob relative to
+    the pack root, `to` is the directory inside overrides/ it lands in. This is
+    how a build directory that git ignores still reaches the right place in the
+    exported pack.
+    """
+    includes = (cfg.get("export") or {}).get("include") or []
+    result: dict[str, Path] = {}
+
+    for entry in includes:
+        if isinstance(entry, str):
+            entry = {"from": entry, "to": ""}
+        src = entry.get("from")
+        if not src:
+            log_warn("export.include entry has no 'from', skipping")
+            continue
+        dest = str(entry.get("to", "")).strip("/")
+        optional = bool(entry.get("optional", False))
+
+        matches = sorted(BASE.glob(src)) if any(c in src for c in "*?[") else [BASE / src]
+        matches = [m for m in matches if m.exists()]
+        if not matches:
+            if not optional:
+                log_warn(f"export.include '{src}' matched nothing")
+            continue
+
+        for match in matches:
+            if match.is_dir():
+                for file in sorted(match.rglob("*")):
+                    if file.is_file():
+                        rel = file.relative_to(match)
+                        result[f"{dest}/{rel}" if dest else str(rel)] = file
+            else:
+                result[f"{dest}/{match.name}" if dest else match.name] = match
+
+    return result
+
+
 def _collect_overrides(*src_dirs: Path) -> dict[str, Path]:
     """Collect override files from directories, later dirs win on path collision."""
     result: dict[str, Path] = {}
@@ -689,6 +790,9 @@ def _collect_export_mods(client_only: bool):
 def export(client_only: bool = False):
     """Export a .mrpack archive, optionally filtering out server-side mods."""
     cfg = load_config()
+
+    run_export_hooks(cfg, "pre")
+    includes = _collect_includes(cfg)
 
     out_dir = BASE / "dist"
     out_dir.mkdir(exist_ok=True)
@@ -772,9 +876,10 @@ def export(client_only: bool = False):
                     buf = io.BytesIO()
                     with zipfile.ZipFile(buf, "w") as inner_zip:
                         inner_zip.writestr("modrinth.index.json", json.dumps(manifest, indent=2))
-                        for rel, file in _collect_overrides(
-                            SHARED_OVERRIDES, CLIENT_OVERRIDES
-                        ).items():
+                        for rel, file in {
+                            **_collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES),
+                            **includes,
+                        }.items():
                             inner_zip.write(file, f"overrides/{rel}")
                         if ICON.exists():
                             inner_zip.write(ICON, "pack.png")
@@ -785,16 +890,21 @@ def export(client_only: bool = False):
                         inner_zip.writestr("overrides/options.txt", options_content)
                     outer_zip.writestr(inner_filename, buf.getvalue())
         log_ok(f"Exported {outer_path}")
+        run_export_hooks(cfg, "post")
         return outer_path
     else:
         with spinning("Building mrpack archive"):
             with zipfile.ZipFile(path, "w") as z:
                 z.writestr("modrinth.index.json", json.dumps(manifest, indent=2))
-                for rel, file in _collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES).items():
+                for rel, file in {
+                    **_collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES),
+                    **includes,
+                }.items():
                     z.write(file, f"overrides/{rel}")
                 if ICON.exists():
                     z.write(ICON, "pack.png")
         log_ok(f"Exported {path}")
+        run_export_hooks(cfg, "post")
         return path
 
 

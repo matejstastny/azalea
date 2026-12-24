@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import shutil
 import socket
@@ -84,6 +85,43 @@ def _github_release(owner, repo, tag):
         sys.exit(1)
 
 
+def _latest_release_tag(owner, repo):
+    """Latest release tag for a repo, or None if it cannot be resolved."""
+    try:
+        req = Request(
+            f"{GITHUB_API}/repos/{owner}/{repo}/releases/latest",
+            headers={"User-Agent": "azalea/0.1", "Accept": "application/vnd.github.v3+json"},
+        )
+        with urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode()).get("tag_name")
+    except Exception:
+        return None
+
+
+def _extract_preserving_mode(zip_file, dest):
+    """Extract a zip, keeping the Unix permission bits.
+
+    zipfile.extractall() drops them, which silently strips the executable bit
+    off anything a pack ships in overrides (post-build hooks, for one).
+    """
+    for info in zip_file.infolist():
+        path = zip_file.extract(info, dest)
+        mode = info.external_attr >> 16
+        if mode and not info.is_dir():
+            os.chmod(path, mode & 0o7777)
+
+
+def _ensure_executable(path):
+    """Add the executable bit wherever the file is already readable.
+
+    Belt and braces for _extract_preserving_mode. A zip built on Windows, or by
+    anything that writes entries with writestr, carries no Unix mode at all, so
+    the mode-preserving extract has nothing to restore and a hook lands 0644.
+    """
+    mode = path.stat().st_mode
+    path.chmod(mode | ((mode & 0o444) >> 2))
+
+
 def _download_pack_github(owner, repo, tag, tmp):
     """Download + extract the pack source from GitHub. Returns (pack_root, release_tag)."""
     release = _github_release(owner, repo, tag)
@@ -100,7 +138,7 @@ def _download_pack_github(owner, repo, tag, tmp):
     extract_dir = Path(tmp) / "pack_source"
     extract_dir.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(io.BytesIO(content)) as z:
-        z.extractall(extract_dir)
+        _extract_preserving_mode(z, extract_dir)
 
     # GitHub zipball has one top-level dir like "owner-repo-abc1234/"
     subdirs = [d for d in extract_dir.iterdir() if d.is_dir()]
@@ -299,6 +337,8 @@ def _apply_overrides(pack_root, server_dir):
                     dest = server_dir / rel
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(file, dest)
+                    if dest.suffix == ".sh":
+                        _ensure_executable(dest)
 
 
 def _ensure_fabric_api(mod_versions, mods_dir, mc, loader):
@@ -532,7 +572,11 @@ def _build(pack_root, source, installed_tag, accept_eula):
     if post_build:
         log_info(f"Running post-build script: {post_build}")
         result = subprocess.run(post_build, shell=True, cwd=server_dir)
-        if result.returncode != 0:
+        if result.returncode == 126:
+            log_err(f"Post-build script is not executable: {post_build}")
+        elif result.returncode == 127:
+            log_err(f"Post-build script not found: {post_build}")
+        elif result.returncode != 0:
             log_warn(f"Post-build script exited with code {result.returncode}")
         else:
             log_ok("Post-build script completed")
@@ -595,7 +639,17 @@ def server_update():
             release_tag = None
 
         if release_tag and release_tag == server_config.get("installed_tag"):
-            log_ok(f"Already on latest ({release_tag})")
+            if not pinned_tag:
+                log_ok(f"Already on latest ({release_tag})")
+                return
+
+            log_ok(f"Already built at pinned tag ({pinned_tag})")
+            latest = (
+                _latest_release_tag(s_data["owner"], s_data["repo"]) if s_type == "github" else None
+            )
+            if latest and latest != pinned_tag:
+                log_warn(f"Newer release available: {latest}")
+                log_info("Run `azalea server unpin` to follow the latest release")
             return
 
         _build(pack_root, source, release_tag, accept_eula=False)

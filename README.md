@@ -63,11 +63,49 @@ azalea export                                    # build a .mrpack archive in di
 | `azalea update -f` | Force re-fetch metadata even if already on latest |
 | `azalea upgrade [mc]` | Upgrade the pack to a new Minecraft version |
 | `azalea check [mc]` | Check compatibility of all mods against a target MC version |
-| `azalea export` | Export a `.mrpack` archive to `dist/` |
+| `azalea export` | Export a `.mrpack` archive to `dist/`, running any [export hooks](#export-hooks) |
 | `azalea export --client` | Export client-only content (skips server-side mods) |
 | `azalea readme` | Regenerate the mod table in your project `README.md` |
 | `azalea prism` | Export the pack and open it in Prism Launcher (detached, nothing is printed to your shell) |
 | `azalea prism --client` | Export client-only and open in Prism Launcher |
+| `azalea prism --group <name>` | Import into a different Prism group (default: `z.azalea`) |
+
+### Export hooks
+
+`azalea.json` can run commands around an export and pull extra files into it. That lets a
+pack build something at export time and ship it without committing the result.
+
+```json
+{
+    "name": "mypack",
+    "minecraft_version": "1.21.1",
+    "export": {
+        "hooks": {
+            "pre": ["./build-ui-pack.sh"],
+            "post": ["echo done"]
+        },
+        "include": [
+            { "from": "build/resourcepacks", "to": "resourcepacks" }
+        ]
+    }
+}
+```
+
+`hooks.pre` runs before anything is built, `hooks.post` after the `.mrpack` is written.
+Both take a list of commands, each either a string run through the shell or a list run
+directly with no shell. The working directory is the pack root, and a non-zero exit stops
+the export rather than shipping something half-built.
+
+Hooks get the pack's details in the environment: `AZALEA_PACK_NAME`, `AZALEA_PACK_VERSION`,
+`AZALEA_MC_VERSION`, `AZALEA_LOADER`, `AZALEA_LOADER_VERSION`, `AZALEA_ROOT`.
+
+`include` copies paths into the export's `overrides/`. `from` is a file, directory, or glob
+relative to the pack root; `to` is where it lands inside `overrides/`. Directories are
+copied whole, keeping their inner structure. Includes are applied after `overrides/shared`
+and `overrides/client`, so they win a path collision. An entry that matches nothing warns;
+add `"optional": true` when that is expected.
+
+Because `azalea prism` exports first, hooks and includes apply there too.
 
 ### Prism Launcher
 
@@ -87,6 +125,17 @@ export AZALEA_PRISM=~/apps/PrismLauncher/prismlauncher
 # windows
 setx AZALEA_PRISM "D:\PrismLauncher\prismlauncher.exe"
 ```
+
+Imported instances land in a `z.azalea` group, so your dev builds stay out of the way of your
+real instances. Azalea does this by seeding Prism's "group for a new instance" setting, which
+the import dialog picks up and shows preselected, so you can still change it there. Pass
+`--group <name>` for a different group, or `--group ""` to leave the instance ungrouped.
+
+Prism only reads that setting at startup, so if Prism is **already open** the group won't be
+preselected on that first import. Pick it in the dialog once and Prism remembers it from then on.
+
+If your Prism data directory isn't where Azalea expects it (portable installs again), point
+`AZALEA_PRISM_DIR` at the directory holding `prismlauncher.cfg`.
 
 ## Server
 

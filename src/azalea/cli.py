@@ -163,6 +163,15 @@ def main():
         metavar="TAG",
         help="Label appended to the instance name in Prism (default: azalea-dev)",
     )
+    prism.add_argument(
+        "--group",
+        default="z.azalea",
+        metavar="GROUP",
+        help=(
+            "Prism instance group to import into, created if missing "
+            "(default: z.azalea; pass an empty string to leave it ungrouped)"
+        ),
+    )
 
     sv = sub.add_parser("server", help="Manage a Minecraft server built from an Azalea pack")
     sv_sub = sv.add_subparsers(dest="server_cmd")
@@ -246,7 +255,7 @@ def main():
         elif args.cmd == "unpin":
             unpin_mod(args.slug)
         elif args.cmd == "prism":
-            prism_import(client_only=args.client, tag=args.tag)
+            prism_import(client_only=args.client, tag=args.tag, group=args.group)
         elif args.cmd == "server":
             if args.server_cmd == "init":
                 server_init(args.source)
