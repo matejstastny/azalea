@@ -56,6 +56,7 @@ src/azalea/
   commands.py   # all pack command implementations
   modrinth.py   # Modrinth API calls
   minecraft.py  # MC version + loader resolution
+  options.py    # one-shot resource pack changes shipped per release
   server.py     # server build/run/update commands
   config.py     # path constants and API base URL
   util.py       # http_json, load_config, save_json, helpers

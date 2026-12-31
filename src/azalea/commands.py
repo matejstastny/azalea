@@ -54,6 +54,8 @@ from azalea.modrinth import (
     resolve_project,
     search_hits,
 )
+from azalea.options import MANIFEST_PATH as OPTIONS_MANIFEST_PATH
+from azalea.options import build_manifest, shipped_resourcepacks
 from azalea.util import (
     ensure_pack_dirs,
     http_json,
@@ -859,6 +861,20 @@ def export(client_only: bool = False):
     add_files_from(RESOURCEPACKS, "resourcepacks")
     add_files_from(SHADERPACKS, "shaderpacks")
 
+    override_files = {
+        **_collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES),
+        **includes,
+    }
+    options_manifest = build_manifest(cfg, shipped_resourcepacks(manifest["files"], override_files))
+    if options_manifest:
+        # azalea writes this one itself, a committed copy is a stale copy
+        stale = [
+            rel for rel in override_files if str(rel).replace(os.sep, "/") == OPTIONS_MANIFEST_PATH
+        ]
+        for rel in stale:
+            log_warn(f"overrides ship {OPTIONS_MANIFEST_PATH}, using the generated one instead")
+            del override_files[rel]
+
     if client_only and PRESETS_OVERRIDES.exists():
         presets = sorted(
             [p for p in PRESETS_OVERRIDES.iterdir() if p.is_file() and p.suffix == ".txt"]
@@ -876,11 +892,12 @@ def export(client_only: bool = False):
                     buf = io.BytesIO()
                     with zipfile.ZipFile(buf, "w") as inner_zip:
                         inner_zip.writestr("modrinth.index.json", json.dumps(manifest, indent=2))
-                        for rel, file in {
-                            **_collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES),
-                            **includes,
-                        }.items():
+                        for rel, file in override_files.items():
                             inner_zip.write(file, f"overrides/{rel}")
+                        if options_manifest:
+                            inner_zip.writestr(
+                                f"overrides/{OPTIONS_MANIFEST_PATH}", options_manifest
+                            )
                         if ICON.exists():
                             inner_zip.write(ICON, "pack.png")
                         try:
@@ -896,11 +913,10 @@ def export(client_only: bool = False):
         with spinning("Building mrpack archive"):
             with zipfile.ZipFile(path, "w") as z:
                 z.writestr("modrinth.index.json", json.dumps(manifest, indent=2))
-                for rel, file in {
-                    **_collect_overrides(SHARED_OVERRIDES, CLIENT_OVERRIDES),
-                    **includes,
-                }.items():
+                for rel, file in override_files.items():
                     z.write(file, f"overrides/{rel}")
+                if options_manifest:
+                    z.writestr(f"overrides/{OPTIONS_MANIFEST_PATH}", options_manifest)
                 if ICON.exists():
                     z.write(ICON, "pack.png")
         log_ok(f"Exported {path}")

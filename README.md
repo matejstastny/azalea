@@ -22,6 +22,7 @@
 - Export to `.mrpack` for use with any Modrinth-compatible launcher
 - Auto-generate mod tables in your project `README`
 - Build and run a Minecraft server directly from a pack source
+- Turn a resource pack on for everyone in one release without resetting their settings
 
 ## Install
 
@@ -106,6 +107,62 @@ and `overrides/client`, so they win a path collision. An entry that matches noth
 add `"optional": true` when that is expected.
 
 Because `azalea prism` exports first, hooks and includes apply there too.
+
+### Resource pack changes
+
+`options.txt` keeps the enabled resource pack list in the same file as every keybind and
+video setting. Ship that file and you overwrite the lot, so a pack that wants one new
+resource pack on either resets everyone's settings or leaves the pack off for everyone who
+already has the file.
+
+`options.resourcepacks` is a list of changes to that pack list, each keyed by the release
+it belongs to:
+
+```json
+{
+    "name": "mypack",
+    "version": "1.7.0",
+    "options": {
+        "resourcepacks": [
+            {
+                "version": "1.7.0",
+                "enable": ["panorama.zip"],
+                "disable": ["old-panorama.zip"],
+                "position": "top"
+            }
+        ]
+    }
+}
+```
+
+- `version` is the release the change ships in, and the key it is remembered by. Write the
+  version you are about to release; nothing compares it against the pack's own version, so
+  it is only ever an id and a sort key. Entries stay in the list for good rather than being
+  deleted after the release, so somebody updating from three versions back still gets every
+  change they missed, in order.
+- `enable` and `disable` take pack filenames as they land in `resourcepacks/`, zipped
+  (`panorama.zip`) or not (`my-pack`), with or without the `file/` prefix the game writes.
+  Built-in ids pass through as they are: Minecraft's own (`vanilla`, `mod_resources`) and
+  namespaced ones from mods (`continuity:default`).
+- `position` is `top`, the default, for the top of the pack screen where it beats every
+  other pack, or `bottom` for just above vanilla assets where everything beats it. Packs
+  are placed in the order you list them, so with `top` the last one ends up highest.
+
+Azalea compiles the list into `config/azalea/options.json` in the export and stops if
+anything in `enable` does not actually ship, since a typo is otherwise silent on the
+player's machine. Nothing in a launcher runs code at install time, so applying the
+manifest is a client mod's job. The contract is small:
+
+- Replay each entry whose `version` the mod has not recorded, in file order, then record
+  it. Azalea writes them oldest first.
+- `top` means the end of the `resourcePacks` list and `bottom` means the start, after
+  `vanilla`. Options.txt stores the list lowest priority first, which is the reverse of
+  what the pack screen shows.
+- A pack already in the list moves to the requested position, so an entry is worth
+  shipping even when the pack is already there but buried.
+
+[trickfirecraft](https://github.com/TrickfireRobotics/minecraft)'s `tfc-packcheck` is the
+reference implementation.
 
 ### Prism Launcher
 
