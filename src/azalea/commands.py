@@ -733,8 +733,8 @@ def _collect_includes(cfg: dict) -> dict[str, Path]:
             if match.is_dir():
                 for file in sorted(match.rglob("*")):
                     if file.is_file():
-                        rel = file.relative_to(match)
-                        result[f"{dest}/{rel}" if dest else str(rel)] = file
+                        rel = file.relative_to(match).as_posix()
+                        result[f"{dest}/{rel}" if dest else rel] = file
             else:
                 result[f"{dest}/{match.name}" if dest else match.name] = match
 
@@ -749,7 +749,7 @@ def _collect_overrides(*src_dirs: Path) -> dict[str, Path]:
             continue
         for file in src_dir.rglob("*"):
             if file.is_file():
-                result[str(file.relative_to(src_dir))] = file
+                result[file.relative_to(src_dir).as_posix()] = file
     return result
 
 
